@@ -1,5 +1,5 @@
 // ============================================================
-//  tab5_analog v2.0 — M5Tab5 アナログシンセサイザー
+//  tab5_analog v2.1 — M5Tab5 アナログシンセサイザー
 //  Author: かずとも / KAZUTOMO
 //  License: MIT (see LICENSE)
 //
@@ -34,6 +34,9 @@
 //    組の切替は画面の GRP ボタン、出典 (SAMPLE / USER) の
 //    切替は SAMPLE / USER ボタン。
 //    画面左端はピッチベンドスライダ (±2 半音)。
+//    USB MIDI キーボードのジョイスティックは、上下 =
+//    ピッチベンド (±2 半音)、左右 = 自動ビブラート
+//    (倒した量で深さが変わる、最大 ±0.5 半音)。
 //
 //  ■ 電源の注意 (USB MIDI 使用時)
 //    キーボードへの給電は Tab5 の USB-A (5V) から行われ
@@ -55,7 +58,7 @@
 // ============================================================
 
 #include <M5Unified.h>
-#include "EspUsbHost.h"  // USB MIDI ホスト (EspUsbHost ライブラリ)
+#include "EspUsbHost.h"  // USB MIDI Phase 1: USB ホスト (microKEY)
 #include <Wire.h>
 #include <FS.h>
 #include <SPI.h>
@@ -402,6 +405,9 @@ static NoteEvent g_evq[32];
 static volatile int g_evHead = 0, g_evTail = 0;
 static volatile int g_voiceMode = MODE_MONO;  // 発音モード (つまみ8短押しで変更)
 static volatile float g_cmdBend = 0.0f;  // ピッチベンド (半音単位, ±2)
+static volatile float g_cmdVib = 0.0f;   // BendVib: ビブラート深さ指令 (0..1)
+static const float VIB_RATE_HZ = 5.5f;   // BendVib: 揺れの速さ (固定)
+static const float VIB_MAX_SEMI = 0.5f;  // BendVib: 最大の深さ (±半音)
 
 // ---------------- USB MIDI (Phase 1) ----------------
 // コールバックは EspUsbHost のタスクで動くので、ノートは専用リングに
@@ -417,6 +423,8 @@ static MidiEv g_midiQ[64];
 static volatile int g_midiHead = 0, g_midiTail = 0;
 static volatile bool g_midiDisc = false;      // 切断の後始末依頼 (loop へ)
 static volatile bool g_midiBendDirty = false; // ベンド表示の更新依頼 (loop へ)
+static volatile int g_midiCc1 = 0;  // BendUD: ジョイスティック上 (CC#1) の現在値 0..127
+static volatile int g_midiCc2 = 0;  // BendUD: ジョイスティック下 (CC#2) の現在値 0..127
 static bool g_usbOk = false;                  // usb.begin() 成功 (表示用)
 
 // (Phase 1r1〜1r4 の診断カウンタは完成版で撤去)
@@ -1466,17 +1474,28 @@ static void onUsbMidiMessage(const EspUsbHostMidiMessage &msg) {
     midiPush(EV_ON, msg.data1);
   } else if (type == 0x80 || type == 0x90) {
     midiPush(EV_OFF, msg.data1);  // Note Off / ベロシティ 0 の Note On
-  } else if (type == 0xE0) {
-    // ピッチベンド: -8192..+8191 → ±2 半音 (タッチスライダと同じ量)
-    int val = (int)(((uint16_t)msg.data2 << 7) | msg.data1) - 8192;
-    float b = val * (2.0f / 8192.0f);
+  } else if (type == 0xB0 && (msg.data1 == 1 || msg.data1 == 2)) {
+    // BendUD: ジョイスティック上下でピッチベンド。
+    // 上 = CC#1、下 = CC#2 (どちらも 0..127、スティックを離すと 0 に戻る)。
+    // ベンド量 = (CC1 - CC2) を ±2 半音へ (タッチスライダと同じ量)。
+    if (msg.data1 == 1) g_midiCc1 = msg.data2; else g_midiCc2 = msg.data2;
+    float b = (float)(g_midiCc1 - g_midiCc2) * (2.0f / 127.0f);
     if (b > 2.0f) b = 2.0f;
     if (b < -2.0f) b = -2.0f;
     g_cmdBend = b;
     g_bend = b;
     g_midiBendDirty = true;
+  } else if (type == 0xE0) {
+    // BendVib: ジョイスティック左右 = 自動ビブラートの深さ。
+    // 左右どちらへ倒しても深さとして使う (符号は無視)。
+    // 中央付近の微小なずれはデッドゾーンで無視する。
+    int val = (int)(((uint16_t)msg.data2 << 7) | msg.data1) - 8192;
+    int av = (val < 0) ? -val : val;
+    float d = 0.0f;
+    if (av > 512) d = (float)(av - 512) * (1.0f / (8192.0f - 512.0f));
+    if (d > 1.0f) d = 1.0f;
+    g_cmdVib = d;
   }
-  // CC#1 などは Phase 2 で対応
 }
 
 // 1r2: MIDI ノートを実際に離す (保留の後始末もここを通る)
@@ -1517,6 +1536,9 @@ static void consumeMidi(void) {
     g_midiTail = g_midiHead;  // 残っていたイベントも捨てる
     g_cmdBend = 0.0f;
     g_bend = 0.0f;
+    g_midiCc1 = 0;  // BendUD: CC 状態も初期化
+    g_midiCc2 = 0;
+    g_cmdVib = 0.0f;  // BendVib: ビブラートも止める
     drawBend();
   }
   // 期限が来た保留 OFF を先に流す
@@ -1569,7 +1591,7 @@ static void drawTop(void) {
   M5.Display.setTextDatum(top_left);
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.drawString("tab5_analog v2.0 + USB MIDI", 100, 4);
+  M5.Display.drawString("tab5_analog v2.1 + USB MIDI", 100, 4);
   // エンコーダ状態 (右寄せ)
   char enc[32];
   if (g_encState == ENC_WARM) {
@@ -1849,6 +1871,8 @@ static void audioTask(void* arg) {
   float bend = 0.0f, bendSm = 0.0f;
   float bendFCur = 1.0f, bendFStep = 0.0f;  // 3r2: ベンド倍率の補間用
   const float bendK = 1.0f - expf(-1.0f / (SR * 0.030f));  // 1r の平滑化
+  float vibCmd = 0.0f, vibDepthSm = 0.0f, vibPh = 0.0f;  // BendVib
+  const float vibK = 1.0f - expf(-1.0f / (SR * 0.060f));  // 深さの平滑化
   float lfoPh = 0.0f;
   uint32_t rng = 22222u;  // ノイズ用 LCG
   uint32_t chunkNo = 0;
@@ -1901,6 +1925,7 @@ static void audioTask(void* arg) {
       applyNoteEvent(t, n, md, glideSnap, releaseSec, mode);
     }
     bend = g_cmdBend;
+    vibCmd = g_cmdVib;  // BendVib
 
     int16_t* buf = s_useA ? s_bufA : s_bufB;
     s_useA = !s_useA;
@@ -1933,12 +1958,19 @@ static void audioTask(void* arg) {
 
     for (int i = 0; i < CHUNK; ++i) {
       bendSm += (bend - bendSm) * bendK;
+      // BendVib: ビブラート (音程 LFO)。深さを平滑化してから
+      // サイン波で ±VIB_MAX_SEMI 半音まで揺らす
+      vibDepthSm += (vibCmd - vibDepthSm) * vibK;
+      vibPh += VIB_RATE_HZ / (float)SR;
+      if (vibPh >= 1.0f) vibPh -= 1.0f;
+      float vibSemi = vibDepthSm * VIB_MAX_SEMI *
+                      sinf(2.0f * (float)M_PI * vibPh);
       lfoPh += lfoInc;
       if (lfoPh >= 1.0f) lfoPh -= 1.0f;
       float lfo = (lfoPh < 0.5f) ? (4.0f * lfoPh - 1.0f) : (3.0f - 4.0f * lfoPh);
       // 3r2: powf は 16 サンプル毎に 1 回だけ。間は線形補間で滑らかに
       if ((i & 15) == 0) {
-        float bendFTgt = powf(2.0f, bendSm / 12.0f);
+        float bendFTgt = powf(2.0f, (bendSm + vibSemi) / 12.0f);  // BendVib 合算
         bendFStep = (bendFTgt - bendFCur) * (1.0f / 16.0f);
         for (int vi = 0; vi < 5; ++vi) {
           Voice& v = s_voices[vi];
